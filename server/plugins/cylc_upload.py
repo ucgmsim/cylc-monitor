@@ -8,12 +8,14 @@ uploader's own monitor, job_resources and job_logs tables. Each of the TABLES be
 it holds replaces that workflow's rows of the same table in the monitor's `cylc`
 database, with a `workflow` column added, in one transaction: an upload is idempotent,
 and readers see the old rows or the new, never a mixture. A column a later Cylc adds is
-added to the merged table. Then schema.sql (the views) is run again, as it is at startup.
+added to the merged table. The same transaction recomputes the workflow's rows of jobs_stored,
+which the jobs view reads (schema.sql, run at startup and when a table or column is added).
 
 The snapshot never becomes a Datasette database of its own, so re-uploading updates the
 workflow rather than adding a second copy, and every workflow can be queried together.
 """
 
+import asyncio
 import gzip
 import re
 import sqlite3
@@ -42,9 +44,8 @@ TABLES = [
 WORKFLOW = re.compile(r"[\w][\w.\-/]{0,200}")
 MAX_BYTES = 256 * 1024 * 1024
 SQLITE_HEADER = b"SQLite format 3\x00"
-# The tables the jobs view joins on a job's key: without these indexes each job rescans its
-# workflow's rows of every one (and parses each task_events message), and the dashboard's
-# queries outrun sql_time_limit_ms on a workflow of a few thousand jobs.
+# The tables jobs_computed joins on a job's key: without these indexes each job rescans its
+# workflow's rows of every one, at every merge.
 JOB_KEY_TABLES = ["task_jobs", "task_events", "job_resources", "job_logs"]
 # Columns the views read that older uploaders' snapshots lack: added (empty) if missing.
 VIEW_COLUMNS = {"job_resources": ["runner", "chunks"]}
@@ -94,6 +95,7 @@ def merge(conn: sqlite3.Connection, snapshot: str, workflow: str) -> dict[str, i
         if "task_jobs" not in uploaded or "monitor" not in uploaded:
             raise ValueError("not a snapshot of a Cylc workflow database")
         counts = {}
+        changed = False  # whether a table or column is new, so the views must be remade
         conn.execute("begin immediate")
         try:
             for table in TABLES:
@@ -102,12 +104,14 @@ def merge(conn: sqlite3.Connection, snapshot: str, workflow: str) -> dict[str, i
                 columns = [r[1] for r in conn.execute(f"pragma up.table_info({quote(table)})") if r[1] != "workflow"]
                 existing = [r[1] for r in conn.execute(f"pragma main.table_info({quote(table)})")]
                 if not existing:
+                    changed = True
                     conn.execute(
                         f"create table main.{quote(table)} (workflow text not null, {', '.join(map(quote, columns))})"
                     )
                     conn.execute(f"create index main.{quote(table + '_workflow')} on {quote(table)} (workflow)")
                 for column in columns:
                     if existing and column not in existing:
+                        changed = True
                         conn.execute(f"alter table main.{quote(table)} add column {quote(column)}")
                 names = ", ".join(map(quote, columns))
                 conn.execute(f"delete from main.{quote(table)} where workflow = ?", (workflow,))
@@ -116,13 +120,17 @@ def merge(conn: sqlite3.Connection, snapshot: str, workflow: str) -> dict[str, i
                     (workflow,),
                 )
                 counts[table] = cursor.rowcount
+            if changed:
+                views(conn)
+            else:
+                conn.execute("delete from jobs_stored where workflow = ?", (workflow,))
+                conn.execute("insert into jobs_stored select * from jobs_computed where workflow = ?", (workflow,))
             conn.execute("commit")
         except BaseException:
             conn.execute("rollback")
             raise
     finally:
         conn.execute("detach database up")
-    views(conn)
     return counts
 
 
@@ -155,7 +163,7 @@ async def upload(request: Request, datasette: Datasette) -> Response:
         return Response.json({"ok": False, "error": "bad or missing ?workflow="}, status=400)
     body = await request.post_body()
     if body[:2] == b"\x1f\x8b":
-        body = gzip.decompress(body)
+        body = await asyncio.to_thread(gzip.decompress, body)  # off the event loop, which serves the pages
     if len(body) > MAX_BYTES or not body.startswith(SQLITE_HEADER):
         return Response.json({"ok": False, "error": "not an SQLite database, or too big"}, status=400)
     db = datasette.get_database(DB)
@@ -170,7 +178,31 @@ async def upload(request: Request, datasette: Datasette) -> Response:
 
 
 def views(conn: sqlite3.Connection) -> None:
-    """(Re)make the views, once a workflow has uploaded (they need its tables).
+    """(Re)make the views and jobs_stored, inside the caller's transaction.
+
+    Parameters
+    ----------
+    conn : sqlite3.Connection
+        The monitor database's write connection, in a transaction.
+    """
+    for table, needed in VIEW_COLUMNS.items():
+        existing = [r[1] for r in conn.execute(f"pragma main.table_info({quote(table)})")]
+        for column in needed:
+            if existing and column not in existing:
+                conn.execute(f"alter table main.{quote(table)} add column {quote(column)}")
+    for table in JOB_KEY_TABLES:
+        if conn.execute("select 1 from main.sqlite_master where type = 'table' and name = ?", (table,)).fetchone():
+            conn.execute(
+                f"create index if not exists main.{quote(table + '_job')}"
+                f" on {quote(table)} (workflow, cycle, name, submit_num)"
+            )
+    for statement in SCHEMA.read_text().split(";\n"):
+        if statement.strip():
+            conn.execute(statement)
+
+
+def prepare(conn: sqlite3.Connection) -> None:
+    """Remake the views in a transaction, once a workflow has uploaded (they need its tables).
 
     Parameters
     ----------
@@ -178,21 +210,13 @@ def views(conn: sqlite3.Connection) -> None:
         The monitor database's write connection.
     """
     if conn.execute("select 1 from sqlite_master where name = 'monitor'").fetchone():
-        with conn:
-            for table, needed in VIEW_COLUMNS.items():
-                existing = [r[1] for r in conn.execute(f"pragma main.table_info({quote(table)})")]
-                for column in needed:
-                    if existing and column not in existing:
-                        conn.execute(f"alter table main.{quote(table)} add column {quote(column)}")
-            for table in JOB_KEY_TABLES:
-                if conn.execute("select 1 from sqlite_master where type = 'table' and name = ?", (table,)).fetchone():
-                    conn.execute(
-                        f"create index if not exists {quote(table + '_job')}"
-                        f" on {quote(table)} (workflow, cycle, name, submit_num)"
-                    )
-            for statement in SCHEMA.read_text().split(";\n"):
-                if statement.strip():
-                    conn.execute(statement)
+        conn.execute("begin immediate")
+        try:
+            views(conn)
+            conn.execute("commit")
+        except BaseException:
+            conn.execute("rollback")
+            raise
 
 
 @hookimpl
@@ -211,7 +235,7 @@ def startup(datasette: Datasette) -> Callable[[], Awaitable[None]]:
     """
 
     async def inner() -> None:
-        await datasette.get_database(DB).execute_write_fn(views, transaction=False)
+        await datasette.get_database(DB).execute_write_fn(prepare, transaction=False)
 
     return inner
 

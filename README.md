@@ -214,7 +214,9 @@ stores that in `task_events`, and the `jobs` view turns it into `max_rss_gb`,
   - `core_hours` = cores × hours running;
   - `rsu` = (1.4 × cores + 0.20 × GB requested) × hours, REANNZ's rates.
 
-  A job's time so far stops at its workflow's last upload. `runner` is `slurm`, `pbs`
+  A job's time so far stops at its workflow's last upload. So its row changes only then, and
+  each upload stores its workflow's rows in the table `jobs_stored`, which `jobs` reads
+  (`jobs_computed` is the calculation). `runner` is `slurm`, `pbs`
   or empty, and `chunks` is a PBS job's select chunk count.
 
   A PBS job's `cores` is the `ncpus` it asked for, as PBS counts them. Where `ncpus`
@@ -234,7 +236,9 @@ stores that in `task_events`, and the `jobs` view turns it into `max_rss_gb`,
 - the workflows;
 - the submitted and running jobs;
 - the latest finished jobs, asked for against used;
-- core-hours by task.
+- core-hours over time by workflow, from finished and running jobs. A job's core-hours
+  build up from its start to its end, or to its workflow's last upload;
+- core-hours by task, for the 40 tasks that used the most.
 
 It has a filter for one workflow. The charts are in `server/datasette.yaml`. Any SQL
 over the tables and views works too.
@@ -475,7 +479,8 @@ PBS run. The tests lay them over the run for a PBS workflow. The tests cover:
 - `tests/test_server.py`: it starts the server on temporary databases and checks:
   - the permissions;
   - that a re-upload replaces rather than adds;
-  - the `jobs` view;
+  - the `jobs` view, and that each upload brings its stored rows up to date;
+  - that the core-hours chart ends at the total of the finished and running jobs;
   - that every dashboard query runs;
   - the status reader;
   - auto_scan's uploads and dashboards;

@@ -10,6 +10,7 @@ import gzip
 import json
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -18,8 +19,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import cylc_upload
 import make_token
 import pytest
+import yaml
 from scan_snapshots import make_cmt_snapshot, make_scan_snapshot
 
 from cylc_monitor import queue, status, upload
@@ -118,6 +121,11 @@ def snapshot(tmp_path: Path, workflow: str, state: str = "running", pbs: bool = 
     return path
 
 
+def dashboard_charts() -> dict[str, dict]:
+    config = yaml.safe_load((SERVER / "datasette.yaml").read_text())
+    return config["plugins"]["datasette-dashboards"]["cylc"]["charts"]
+
+
 def test_only_the_writer_may_upload(monitor: dict, tmp_path: Path) -> None:
     body = snapshot(tmp_path, "w/run1").read_bytes()
     target = f"{monitor['url']}/-/cylc/upload?workflow=w/run1"
@@ -205,10 +213,6 @@ def test_jobs_view_pbs(monitor: dict, tmp_path: Path) -> None:
 
 
 def test_views_over_an_older_uploaders_tables(tmp_path: Path) -> None:
-    import sqlite3
-
-    import cylc_upload
-
     path = snapshot(tmp_path, "w/old")
     with sqlite3.connect(path) as old:  # as an uploader from before PBS support made it
         old.execute("alter table job_resources drop column runner")
@@ -219,19 +223,79 @@ def test_views_over_an_older_uploaders_tables(tmp_path: Path) -> None:
     assert rows == [(8, None, None)] * 2
 
 
-def test_dashboard_queries_run(monitor: dict) -> None:
-    import yaml
+def merged(tmp_path: Path, workflow: str, *changes: str) -> sqlite3.Connection:
+    """The monitor's database after two uploads, the second with `changes` made to the run."""
+    conn = sqlite3.connect(f"file:{tmp_path / 'cylc.db'}", uri=True, isolation_level="IMMEDIATE")  # as Datasette does
+    path = snapshot(tmp_path, workflow)
+    cylc_upload.merge(conn, str(path), workflow)
+    with sqlite3.connect(path) as edited:
+        for change in changes:
+            edited.execute(change)
+    cylc_upload.merge(conn, str(path), workflow)
+    return conn
 
-    charts = yaml.safe_load((SERVER / "datasette.yaml").read_text())["plugins"]["datasette-dashboards"]["cylc"][
-        "charts"
-    ]
-    for chart in charts.values():
+
+STILL_RUNNING = (
+    "update task_jobs set time_run_exit = null, run_status = null where name = 'sim' and cycle = '2'",
+    """update monitor set uploaded_at = (select strftime('%Y-%m-%dT%H:%M:%SZ', time_run, '+2 hours')
+       from task_jobs where name = 'sim' and cycle = '2')""",
+)
+
+
+def test_stored_jobs_follow_each_upload(tmp_path: Path) -> None:
+    conn = merged(tmp_path, "w/a", *STILL_RUNNING)
+    cylc_upload.merge(conn, str(snapshot(tmp_path, "w/b")), "w/b")
+    for _ in range(2):  # after the merges, and again after a restart
+        assert conn.execute("select state, run_s, core_hours from jobs where workflow = 'w/a' and name = 'sim' and cycle = '2'").fetchall() == [("running", 7200, 16)]  # fmt: skip
+        assert conn.execute("select workflow, count(*) from jobs group by workflow").fetchall() == [("w/a", 8), ("w/b", 8)]  # fmt: skip
+        assert conn.execute("select * from jobs_stored except select * from jobs_computed").fetchall() == []
+        cylc_upload.prepare(conn)
+
+
+def test_a_repeated_profile_counts_its_job_once(tmp_path: Path) -> None:
+    conn = merged(
+        tmp_path, "w/a", "insert into task_events select * from task_events where message like '%cylc_profiler%'"
+    )
+    assert conn.execute("select count(*) from jobs").fetchone() == (8,)
+
+
+def test_startup_replaces_an_older_servers_views(tmp_path: Path) -> None:
+    conn = merged(tmp_path, "w/a")
+    for old in (
+        "drop view workflows", "drop view jobs", "drop view jobs_computed", "drop table jobs_stored",
+        "create view jobs as select * from task_jobs", "create view workflows as select * from monitor",
+    ):  # fmt: skip
+        conn.execute(old)
+    cylc_upload.prepare(conn)
+    assert conn.execute("select succeeded from workflows").fetchone() == (6,)
+
+
+def test_cumulative_core_hours_include_running_jobs(tmp_path: Path) -> None:
+    conn = merged(tmp_path, "w/a", *STILL_RUNNING)
+    query = dashboard_charts()["cumulative"]["query"].replace("[[", "/*").replace("]]", "*/")
+    points = [hours for _, _, hours in conn.execute(query)]
+    assert points[0] == 0 and points == sorted(points)
+    total = conn.execute("select sum(cores * run_s) / 3600.0 from jobs").fetchone()[0]
+    assert total > 16 and points[-1] == pytest.approx(total, abs=0.06)
+
+
+def test_dashboard_queries_run(monitor: dict) -> None:
+    for chart in dashboard_charts().values():
         query = chart["query"].replace("[[", "/*").replace("]]", "*/")
         sql(monitor, query)  # asserts 200
     status_code, body = request(f"{monitor['url']}/-/dashboards/cylc", monitor["reader"])
     assert status_code == 200
     # Behind a TLS proxy the charts' data URLs must be https, or the browser blocks them.
     assert b"'https://127.0.0.1" in body and b"'http://127.0.0.1" not in body
+
+
+def test_chart_queries_are_not_redirected(monitor: dict) -> None:
+    url = f"{monitor['url']}/cylc.json?sql=select+1+as+n&_shape=array"
+    headers = {"Authorization": f"Bearer {monitor['reader']}"}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as response:
+        assert response.url == url and json.load(response) == [{"n": 1}]
+    for actor in (None, "writer", "queue-writer"):
+        assert request(url, monitor.get(actor or ""))[0] == 403
 
 
 def test_status_ignores_a_retry_that_succeeded(monitor: dict, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:

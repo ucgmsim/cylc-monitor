@@ -34,7 +34,7 @@ plugins:
     admin_password_hash:
       $env: ADMIN_PASSWORD_HASH
   # /-/dashboards/cylc. Active workflows: those not stopped (running, paused, stalled or silent),
-  # read off monitor.status rather than the workflows view, which would compute jobs twice.
+  # read off monitor.status.
   datasette-dashboards:
     cylc:
       title: Cylc workflows
@@ -154,21 +154,39 @@ plugins:
             FROM j, step
             GROUP BY t / s, state, rank
         cumulative:
-          title: Core-hours used, finished jobs
+          title: Core-hours used, finished and running jobs
           db: cylc
           library: vega-lite
           display:
-            mark: {type: line, interpolate: step-after, point: false, tooltip: true}
+            mark: {type: line, point: false, tooltip: true}
             encoding:
-              x: {field: time_run_exit, type: temporal, title: Time}
+              x: {field: time, type: temporal, title: Time}
               y: {field: core_hours, type: quantitative, title: Core-hours (cumulative)}
               color: {field: workflow, type: nominal, title: Workflow}
+          # Each job accrues its cores from its start to its end, or to its workflow's last upload,
+          # so the total at time t is t * (cores running) - (cores * time, summed over the starts
+          # less the ends so far). It is linear between those events. Only the first and last
+          # event in each of about 100 steps are kept: a point a job overran max_returned_rows,
+          # which dropped whole workflows from the chart.
           query: >
-            SELECT workflow, strftime('%Y-%m-%dT%H:%M:%SZ', time_run_exit) AS time_run_exit,
-                   round(sum(core_hours) OVER (PARTITION BY workflow ORDER BY julianday(time_run_exit)
-                                               ROWS UNBOUNDED PRECEDING), 1) AS core_hours
-            FROM jobs WHERE time_run_exit IS NOT NULL AND core_hours > 0 [[ AND workflow = :workflow ]]
-            ORDER BY workflow, time_run_exit
+            WITH j AS (
+              SELECT workflow, cores, CAST(strftime('%s', time_run) AS INTEGER) AS t, CAST(run_s AS INTEGER) AS run_s
+              FROM jobs WHERE cores > 0 AND run_s > 0 [[ AND workflow = :workflow ]]
+            ), event AS (
+              SELECT workflow, t, cores FROM j UNION ALL SELECT workflow, t + run_s, -cores FROM j
+            ), total AS (
+              SELECT workflow, t, t * sum(cores) OVER so_far - sum(cores * t) OVER so_far AS core_s
+              FROM event WINDOW so_far AS (PARTITION BY workflow ORDER BY t)
+            ), step AS (
+              SELECT max((max(t) - min(t)) / 100, 1) AS s FROM event
+            ), bin AS (
+              SELECT workflow, min(t) AS t0, min(core_s) AS c0, max(t) AS t1, max(core_s) AS c1
+              FROM total, step GROUP BY workflow, t / s
+            )
+            SELECT workflow, strftime('%Y-%m-%dT%H:%M:%SZ', t0, 'unixepoch') AS time, round(c0 / 3600.0, 1) AS core_hours FROM bin
+            UNION
+            SELECT workflow, strftime('%Y-%m-%dT%H:%M:%SZ', t1, 'unixepoch'), round(c1 / 3600.0, 1) FROM bin
+            ORDER BY workflow, time
         workflows:
           title: Workflows
           db: cylc
@@ -187,7 +205,7 @@ plugins:
               [[ AND j.workflow = :workflow ]]
             ORDER BY j.state DESC, j.time_submit
         by-task:
-          title: Core-hours by task
+          title: Core-hours by task, top 40
           db: cylc
           library: vega-lite
           display:
@@ -199,6 +217,7 @@ plugins:
           query: >
             SELECT workflow, name, round(sum(core_hours), 1) AS core_hours FROM jobs
             WHERE core_hours > 0 [[ AND workflow = :workflow ]] GROUP BY workflow, name
+            ORDER BY sum(core_hours) DESC LIMIT 40
         finished:
           title: Finished jobs, latest 200 (asked for vs used)
           db: cylc
