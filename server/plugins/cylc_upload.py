@@ -161,7 +161,9 @@ async def upload(request: Request, datasette: Datasette) -> Response:
     workflow = request.args.get("workflow", "")
     if not WORKFLOW.fullmatch(workflow):
         return Response.json({"ok": False, "error": "bad or missing ?workflow="}, status=400)
-    body = await request.post_body()
+    # Datasette 1.0a41's post_body caps the body at max_post_body_bytes (default 2 MB) and
+    # raises 413 past it; pass our own limit so a grown snapshot isn't rejected before we see it.
+    body = await request.post_body(max_bytes=MAX_BYTES)
     if body[:2] == b"\x1f\x8b":
         body = await asyncio.to_thread(gzip.decompress, body)  # off the event loop, which serves the pages
     if len(body) > MAX_BYTES or not body.startswith(SQLITE_HEADER):

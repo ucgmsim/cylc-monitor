@@ -136,6 +136,15 @@ def test_only_the_writer_may_upload(monitor: dict, tmp_path: Path) -> None:
     assert request(f"{monitor['url']}/-/dashboards/cylc")[0] == 403
 
 
+def test_upload_larger_than_datasettes_default_body_limit(monitor: dict, tmp_path: Path) -> None:
+    # Datasette 1.0a41's post_body caps the body at max_post_body_bytes (default 2 MB, and the
+    # server is run without raising that setting). A snapshot that has grown past it must still
+    # reach the handler: a 3 MB body is rejected for its content (400, not a snapshot), not with
+    # a 413 before the plugin ever sees it.
+    big = b"x" * (3 * 1024 * 1024)
+    assert request(f"{monitor['url']}/-/cylc/upload?workflow=w/big", monitor["writer"], big)[0] == 400
+
+
 def test_a_second_upload_replaces_the_first(monitor: dict, tmp_path: Path) -> None:
     for state in ("running", "running", "stopped"):
         upload.upload(

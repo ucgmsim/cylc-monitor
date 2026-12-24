@@ -303,7 +303,9 @@ async def upload(request: Request, datasette: Datasette) -> Response:
     length = request.headers.get("content-length")
     if length and length.isdigit() and int(length) > MAX_BYTES:
         return Response.json({"ok": False, "error": "snapshot too big"}, status=413)
-    body = await request.post_body()
+    # Datasette 1.0a41's post_body caps the body at max_post_body_bytes (default 2 MB) and
+    # raises 413 past it; pass our own limit so the content-length check above is the real one.
+    body = await request.post_body(max_bytes=MAX_BYTES)
     try:
         body = gunzip_limited(body)
     except ValueError as error:
